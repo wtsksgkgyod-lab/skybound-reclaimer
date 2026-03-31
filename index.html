@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <!--
+      このゲームはiPhone SE3のようなコンパクトな端末でも
+      スムーズに遊べるよう、レスポンシブなデザインになっています。
+      ページ全体をキャンバスが占め、ユーザー操作によって
+      オーディオコンテキストが開始されます。
+    -->
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, user-scalable=no"
+    />
+    <title>Skybound&nbsp;Reclaimer</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        background: #000;
+        font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue",
+          "Segoe UI", Roboto, sans-serif;
+      }
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        touch-action: none;
+      }
+      #overlay {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        align-items: center;
+        background: rgba(0, 0, 0, 0.8);
+        color: #fff;
+        text-align: center;
+        z-index: 10;
+      }
+      #overlay h1 {
+        margin: 0 0 0.5em 0;
+        font-size: 2em;
+        letter-spacing: 0.05em;
+      }
+      #overlay p {
+        margin: 0.5em 1em;
+        line-height: 1.4;
+      }
+      #overlay button {
+        background: #1e88e5;
+        color: #fff;
+        border: none;
+        padding: 0.6em 1.2em;
+        margin-top: 1em;
+        font-size: 1em;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="gameCanvas"></canvas>
+    <!-- 最初とゲームオーバー時に表示するオーバーレイ -->
+    <div id="overlay">
+      <h1>Skybound Reclaimer</h1>
+      <p>画面をタップして旅を始めてください。</p>
+      <button id="startButton">Start</button>
+    </div>
+    <script>
+/*
+ * Skybound Reclaimer
+ *
+ * このファイルはゲームの主要ロジックを担当します。
+ * プレイヤーは飛行機を操縦し、静かな世界を進みながら
+ * 障害物を避け、エネルギーオーブを集めます。
+ * 背景や音は手作業で描画/生成されており、iPhone SE3 でも
+ * 快適に動作するように設計されています。
+ */
+
+(function () {
+  const canvas = document.getElementById("gameCanvas");
+  const ctx = canvas.getContext("2d");
+  const overlay = document.getElementById("overlay");
+  const startButton = document.getElementById("startButton");
+
+  let width = 0;
+  let height = 0;
+  let dpr = window.devicePixelRatio || 1;
+
+  // Game state variables
+  let playing = false;
+  let ended = false;
+  let lastTime = 0;
+  let worldX = 0; // world position (pixels)
+  let score = 0;
+  let distance = 0;
+  let messageQueue = [];
+  let activeMessage = null;
+  let messageTimer = 0;
+
+  // Player
+  const player = {
+    x: 0,
+    y: 0,
+    vy: 0,
+    width: 40,
+    height: 20,
+  };
+  const gravity = 400;
+  const climbAccel = 600;
+  let inputActive = false;
+
+  // Obstacles and pickups
+  let obstacles = [];
+  let pickups = [];
+  const obstacleSpacing = 500; // distance between obstacles
+  let nextObstacleX = 600;
+
+  // Clouds for parallax
+  let clouds = [];
+  // Stars for distant backdrop
+  let stars = [];
+  // Audio context and nodes
+  let audioCtx;
+  let engineGain;
+  let engineOsc1;
+  let engineOsc2;
+  let windGain;
+  let windNoise;
+
+  function resize() {
+    dpr = window.devicePixelRatio || 1;
+    width = window.innerWidth;
+    height = window.innerHeight;
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    // Reset transform each resize
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  window.addEventListener("resize", resize);
+  resize();
+
+  // Utility: random number within range
+  function rand(min, max) {
+    return Math.random() * (max - min) + min;
+  }
+
+  // Create and start audio nodes for engine and wind
+  function setupAudio() {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+    // Engine hum: two sawtooth oscillators
+    engineOsc1 = audioCtx.createOscillator();
+    engineOsc1.type = "sawtooth";
+    engineOsc1.frequency.value = 80;
+    engineOsc2 = audioCtx.createOscillator();
+    engineOsc2.type = "sawtooth";
+    engineOsc2.frequency.value = 160;
+    engineGain = audioCtx.createGain();
+    engineGain.gain.value = 0.0;
+    engineOsc1.connect(engineGain);
+    engineOsc2.connect(engineGain);
+    engineGain.connect(audioCtx.destination);
+    engineOsc1.start();
+    engineOsc2.start();
+
+    // Wind noise: generate a buffer of random values and filter it
+    const bufferSize = 2 * audioCtx.sampleRate;
+    const noiseBuffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+    const noiseSource = audioCtx.createBufferSource();
+    noiseSource.buffer = noiseBuffer;
+    noiseSource.loop = true;
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.value = 800;
+    noiseSource.connect(filter);
+    windGain = audioCtx.createGain();
+    windGain.gain.value = 0.0;
+    filter.connect(windGain);
+    windGain.connect(audioCtx.destination);
+    noiseSource.start();
+    windNoise = noiseSource;
+  }
+
+  // Play a short beep when collecting an orb
+  function playBeep() {
+    if (!audioCtx) return;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = "triangle";
+    osc.frequency.value = 660;
+    gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.2);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + 0.2);
+  }
+
+  // Set engine and wind volumes based on input and velocity
+  function updateAudio() {
+    if (!audioCtx) return;
+    // Engine volume increases when input is active
+    const target = inputActive ? 0.15 : 0.05;
+    engineGain.gain.setTargetAtTime(target, audioCtx.currentTime, 0.1);
+    // Wind volume increases with vertical speed magnitude
+    const windLevel = Math.min(Math.abs(player.vy) / 400, 1) * 0.2;
+    windGain.gain.setTargetAtTime(windLevel, audioCtx.currentTime, 0.1);
+  }
+
+  // Spawn initial clouds
+  function initClouds() {
+    clouds = [];
+    const num = 8;
+    for (let i = 0; i < num; i++) {
+      clouds.push({
+        x: rand(0, width),
+        y: rand(0, height * 0.6),
+        size: rand(40, 120),
+        speed: rand(0.2, 0.6),
+      });
+    }
+  }
+
+  // Spawn distant stars
+  function initStars() {
+    stars = [];
+    const numStars = 50;
+    for (let i = 0; i < numStars; i++) {
+      stars.push({
+        x: rand(0, width),
+        y: rand(0, height * 0.5),
+        alpha: rand(0.3, 0.8),
+        speed: rand(0.05, 0.15),
+      });
+    }
+  }
+
+  // Spawn obstacles and pickups
+  function spawnObstacle() {
+    const gapSize = rand(height * 0.25, height * 0.35);
+    const gapY = rand(gapSize / 2 + 40, height - gapSize / 2 - 40);
+    const widthObs = 60;
+    const obsX = worldX + width + rand(0, 100);
+    obstacles.push({ x: obsX, y: 0, w: widthObs, hTop: gapY - gapSize / 2, hBottom: height - (gapY + gapSize / 2) });
+    // Spawn a pickup between the gap
+    pickups.push({ x: obsX + widthObs + 50, y: gapY, r: 10, collected: false });
+    nextObstacleX = obsX + obstacleSpacing;
+  }
+
+  function resetGame() {
+    playing = true;
+    ended = false;
+    lastTime = performance.now();
+    worldX = 0;
+    score = 0;
+    distance = 0;
+    nextObstacleX = width * 1.5;
+    obstacles = [];
+    pickups = [];
+    initClouds();
+    initStars();
+    // messages to display at certain distances (in pixels)
+    messageQueue = [
+      { pos: 500, text: "遠い故郷をあとに、風の音だけが聞こえる。", shown: false },
+      { pos: 1500, text: "廃墟の影が見える…慎重に進もう。", shown: false },
+      { pos: 3000, text: "静かな空に、何かが待っている。", shown: false },
+      { pos: 5000, text: "旅はまだ始まったばかり。", shown: false },
+    ];
+    activeMessage = null;
+    messageTimer = 0;
+    // Position player
+    player.x = width * 0.2;
+    player.y = height * 0.5;
+    player.vy = 0;
+    // Start audio if not yet started
+    if (!audioCtx) setupAudio();
+    audioCtx.resume();
+    updateAudio();
+    // Kick off game loop
+    requestAnimationFrame(gameLoop);
+  }
+
+  // Show overlay for game over with stats
+  function showGameOver() {
+    ended = true;
+    playing = false;
+    // Stop engine sounds gradually
+    if (audioCtx) {
+      engineGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.3);
+      windGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.3);
+    }
+    overlay.innerHTML = `
+      <h1>航行終了</h1>
+      <p>距離: ${(distance / 10).toFixed(0)} m<br>スコア: ${score}</p>
+      <button id="restartButton">Restart</button>
+    `;
+    overlay.style.display = "flex";
+    const restartButton = document.getElementById("restartButton");
+    restartButton.addEventListener("click", () => {
+      overlay.style.display = "none";
+      resetGame();
+    });
+  }
+
+  // Main game update and render loop
+  function gameLoop(now) {
+    if (!playing) return;
+    const dt = (now - lastTime) / 1000;
+    lastTime = now;
+    update(dt);
+    draw();
+    if (playing) requestAnimationFrame(gameLoop);
+  }
+
+  function update(dt) {
+    worldX += 200 * dt; // scroll speed
+    distance = worldX;
+
+    // Player physics
+    if (inputActive) {
+      player.vy -= climbAccel * dt;
+    } else {
+      player.vy += gravity * dt;
+    }
+    // Apply damping
+    player.vy *= 0.98;
+    player.y += player.vy * dt;
+    // Keep within screen
+    const margin = 10;
+    if (player.y < margin) {
+      player.y = margin;
+      player.vy = 0;
+    }
+    if (player.y + player.height > height - margin) {
+      player.y = height - margin - player.height;
+      player.vy = 0;
+    }
+
+    // Update clouds positions
+    clouds.forEach((cl) => {
+      const worldOffset = worldX * cl.speed * 0.05;
+      // convert to screen x
+      const screenX = cl.x - worldOffset;
+      if (screenX < -cl.size) {
+        // reposition to right side beyond screen
+        cl.x += width + cl.size + rand(100, 300);
+        cl.y = rand(0, height * 0.6);
+        cl.size = rand(40, 120);
+        cl.speed = rand(0.2, 0.6);
+      }
+    });
+
+    // Update stars positions (very slow parallax)
+    stars.forEach((st) => {
+      const screenX = st.x - worldX * st.speed * 0.02;
+      if (screenX < -10) {
+        st.x += width + rand(50, 200);
+        st.y = rand(0, height * 0.5);
+        st.alpha = rand(0.3, 0.8);
+        st.speed = rand(0.05, 0.15);
+      }
+    });
+
+    // Spawn obstacles if needed
+    if (worldX + width > nextObstacleX) {
+      spawnObstacle();
+    }
+    // Remove passed obstacles
+    obstacles = obstacles.filter((obs) => obs.x + obs.w > worldX - 100);
+    // Remove passed pickups
+    pickups = pickups.filter((p) => p.x > worldX - 50 && !p.collected);
+
+    // Collision detection
+    const playerBox = {
+      left: player.x,
+      right: player.x + player.width,
+      top: player.y,
+      bottom: player.y + player.height,
+    };
+    for (const obs of obstacles) {
+      const relativeX = obs.x - worldX;
+      // top rectangle
+      const topRect = {
+        left: relativeX,
+        right: relativeX + obs.w,
+        top: 0,
+        bottom: obs.hTop,
+      };
+      const bottomRect = {
+        left: relativeX,
+        right: relativeX + obs.w,
+        top: height - obs.hBottom,
+        bottom: height,
+      };
+      if (
+        rectsOverlap(playerBox, topRect) ||
+        rectsOverlap(playerBox, bottomRect)
+      ) {
+        showGameOver();
+        return;
+      }
+    }
+    // Check pickups
+    for (const p of pickups) {
+      if (!p.collected) {
+        const px = p.x - worldX;
+        const py = p.y;
+        const dx = player.x + player.width / 2 - px;
+        const dy = player.y + player.height / 2 - py;
+        const dist2 = dx * dx + dy * dy;
+        if (dist2 < (p.r + Math.min(player.width, player.height) / 2) ** 2) {
+          p.collected = true;
+          score += 1;
+          playBeep();
+        }
+      }
+    }
+
+    // Update audio volumes
+    updateAudio();
+
+    // Update messages
+    if (!activeMessage) {
+      for (const msg of messageQueue) {
+        if (!msg.shown && worldX > msg.pos) {
+          activeMessage = msg;
+          msg.shown = true;
+          messageTimer = 0;
+          break;
+        }
+      }
+    } else {
+      messageTimer += dt;
+      if (messageTimer > 4) {
+        activeMessage = null;
+      }
+    }
+  }
+
+  // Helper to check rectangle overlap
+  function rectsOverlap(a, b) {
+    return (
+      a.left < b.right &&
+      a.right > b.left &&
+      a.top < b.bottom &&
+      a.bottom > b.top
+    );
+  }
+
+  function draw() {
+    // Clear
+    ctx.clearRect(0, 0, width, height);
+    // Draw background gradient
+    const grad = ctx.createLinearGradient(0, 0, 0, height);
+    grad.addColorStop(0, "#0b2148");
+    grad.addColorStop(1, "#4a77a3");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
+    // Draw sun disk near top right
+    const sunX = width * 0.8;
+    const sunY = height * 0.2;
+    const sunR = Math.min(width, height) * 0.08;
+    const sunGrad = ctx.createRadialGradient(
+      sunX,
+      sunY,
+      sunR * 0.2,
+      sunX,
+      sunY,
+      sunR
+    );
+    sunGrad.addColorStop(0, "rgba(255,255,255,0.9)");
+    sunGrad.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = sunGrad;
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2);
+    ctx.fill();
+    // Mountains layers (far -> near)
+    // Farther mountains are darker but still visible
+    drawMountains(worldX * 0.1, height * 0.55, 0.8, "#1f2f4b");
+    drawMountains(worldX * 0.2, height * 0.65, 1.2, "#294a70");
+    drawMountains(worldX * 0.3, height * 0.75, 1.6, "#3a5f8f");
+    // Stars (drawn after background gradient but before clouds)
+    stars.forEach((st) => {
+      const x = st.x - worldX * st.speed * 0.02;
+      const y = st.y;
+      ctx.fillStyle = `rgba(255, 255, 255, ${st.alpha})`;
+      ctx.beginPath();
+      ctx.arc(x, y, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    // Clouds
+    clouds.forEach((cl) => {
+      const offsetX = cl.x - worldX * cl.speed * 0.05;
+      drawCloud(offsetX, cl.y, cl.size);
+    });
+    // Obstacles
+    ctx.fillStyle = "#4a6687";
+    obstacles.forEach((obs) => {
+      const x = obs.x - worldX;
+      // top
+      ctx.fillRect(x, 0, obs.w, obs.hTop);
+      // bottom
+      ctx.fillRect(x, height - obs.hBottom, obs.w, obs.hBottom);
+    });
+    // Pickups
+    pickups.forEach((p) => {
+      if (!p.collected) {
+        const x = p.x - worldX;
+        ctx.fillStyle = "#ffd966";
+        ctx.beginPath();
+        ctx.arc(x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#fff7b2";
+        ctx.beginPath();
+        ctx.arc(x, p.y, p.r * 0.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    });
+    // Player
+    drawPlayer(player.x, player.y, player.width, player.height);
+    // HUD: distance and score
+    ctx.font = "16px sans-serif";
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    ctx.fillText(`距離: ${(distance / 10).toFixed(0)} m`, 10, 20);
+    ctx.fillText(`スコア: ${score}`, 10, 40);
+    // Message overlay
+    if (activeMessage) {
+      const alpha = messageTimer < 0.5 ? messageTimer / 0.5 : messageTimer > 3.5 ? (4 - messageTimer) / 0.5 : 1;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+      ctx.fillStyle = "rgba(0,0,0,0.5)";
+      const padding = 10;
+      ctx.font = "20px sans-serif";
+      const text = activeMessage.text;
+      const metrics = ctx.measureText(text);
+      const boxWidth = metrics.width + padding * 2;
+      const boxHeight = 32 + padding * 2;
+      const boxX = (width - boxWidth) / 2;
+      const boxY = height * 0.1;
+      ctx.fillRect(boxX, boxY, boxWidth, boxHeight);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(text, boxX + padding, boxY + 24);
+      ctx.restore();
+    }
+  }
+
+  function drawMountains(offset, baseY, scale, color) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(0, height);
+    const step = width / 8;
+    for (let i = -1; i <= 9; i++) {
+      const x = i * step;
+      const worldPos = (x + offset) / (width * scale);
+      const y = baseY + Math.sin(worldPos * 3 + scale) * 30 * scale;
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(width, height);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawCloud(x, y, size) {
+    ctx.save();
+    ctx.globalAlpha = 0.8;
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.ellipse(x, y, size, size * 0.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 0.6;
+    ctx.beginPath();
+    ctx.ellipse(x - size * 0.4, y + size * 0.1, size * 0.8, size * 0.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawPlayer(px, py, w, h) {
+    ctx.save();
+    ctx.translate(px + w / 2, py + h / 2);
+    // Body
+    ctx.fillStyle = "#9fbde9";
+    ctx.beginPath();
+    ctx.moveTo(-w * 0.5, 0);
+    ctx.lineTo(-w * 0.2, -h * 0.5);
+    ctx.lineTo(w * 0.5, 0);
+    ctx.lineTo(-w * 0.2, h * 0.5);
+    ctx.closePath();
+    ctx.fill();
+    // Cockpit window
+    ctx.fillStyle = "#d8e6ff";
+    ctx.beginPath();
+    ctx.moveTo(-w * 0.15, -h * 0.3);
+    ctx.lineTo(w * 0.25, 0);
+    ctx.lineTo(-w * 0.15, h * 0.3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Input handling
+  function startInput() {
+    inputActive = true;
+  }
+  function endInput() {
+    inputActive = false;
+  }
+  // Support both mouse and touch
+  canvas.addEventListener("mousedown", startInput);
+  canvas.addEventListener("mouseup", endInput);
+  canvas.addEventListener("mouseleave", endInput);
+  canvas.addEventListener("touchstart", (e) => {
+    e.preventDefault();
+    startInput();
+  });
+  canvas.addEventListener("touchend", (e) => {
+    e.preventDefault();
+    endInput();
+  });
+  canvas.addEventListener("touchcancel", (e) => {
+    e.preventDefault();
+    endInput();
+  });
+
+  // Start button handler
+  startButton.addEventListener("click", () => {
+    overlay.style.display = "none";
+    resetGame();
+  });
+})();
+</script>
+  </body>
+</html>
